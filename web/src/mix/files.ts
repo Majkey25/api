@@ -17,15 +17,20 @@ function validName(name: unknown): name is string {
   return typeof name === 'string' && name.length > 0 && name.length <= 128 && !/[/\\]/.test(name);
 }
 
-// Keep the original file bytes. A rig contains no DI recording or backing track.
-async function stage(file: File, type: 'nam' | 'ir') {
-  checkStage(file, type);
-  const bytes = new Uint8Array(await file.arrayBuffer());
+function encodeBase64(bytes: Uint8Array & { toBase64?(): string }): string {
+  if (bytes.toBase64) return bytes.toBase64();
   let raw = '';
   for (let i = 0; i < bytes.length; i += 8192) {
     raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
   }
-  return { type, name: file.name, data: btoa(raw) };
+  return btoa(raw);
+}
+
+// Keep the original file bytes. A rig contains no DI recording or backing track.
+async function stage(file: File, type: 'nam' | 'ir') {
+  checkStage(file, type);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return { type, name: file.name, data: encodeBase64(bytes) };
 }
 
 export async function saveRig(rig: Rig, gain: number) {
