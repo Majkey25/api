@@ -2,11 +2,11 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { fetchModel } from 'neural-amp-modeler-wasm';
 import { models } from 'neural-amp-modeler-wasm/library';
 import logo from '../assets/t3k.svg';
+import { candidates, limit } from './capture';
 import { keys, metrics, rate, type Metric } from './probes';
 import { analyze, type Result } from './render';
 import { rank } from './rank';
 
-const limit = 16;
 type Source = { name: string; read: () => Promise<string> };
 const examples = models.map(({ name, url }) => ({ name, read: () => fetchModel(url) }));
 
@@ -71,15 +71,15 @@ export function ToneDna() {
     void audio.current?.close();
   }, []);
 
-  async function add(sources: Source[]) {
+  async function add(sources: ArrayLike<Source | File>) {
     if (locked || !sources.length) return;
     const run = ++batch.current;
     const seen = new Set(rows.map(r => r.id));
-    const jobs = sources.slice(0, limit - seen.size);
-    setMessages(jobs.length === sources.length ? [] : ['Only the first available slots will be filled.']);
+    setMessages(sources.length > limit ? [`Only the first ${limit} files will be checked.`] : []);
     setQuery('');
-    for (const [i, job] of jobs.entries()) {
-      setProgress(`Measuring ${i + 1} of ${jobs.length} · ${job.name}`);
+    for (const { source, i, count } of candidates(sources, seen)) {
+      const job = 'read' in source ? source : local(source);
+      setProgress(`Measuring ${i + 1} of ${count} · ${job.name}`);
       try {
         const json = await job.read();
         if (run !== batch.current) return;
@@ -87,6 +87,9 @@ export function ToneDna() {
         if (run !== batch.current) return;
         seen.add(row.id);
         setRows(prev => [...prev, row]);
+        if (seen.size === limit && i + 1 < count) {
+          setMessages(prev => [...prev, 'Capture list full. Remaining files skipped.']);
+        }
       } catch (e) {
         if (run !== batch.current) return;
         const reason = e instanceof SyntaxError ? 'Invalid NAM file.'
@@ -146,7 +149,7 @@ export function ToneDna() {
         <button aria-pressed={reference} onClick={() => setPin(reference ? undefined : row)}>
           {reference ? 'Unpin' : 'Pin'}
         </button>
-        <button aria-label={`Remove ${row.name}`} onClick={() => {
+        <button aria-label={`Remove ${row.name}`} disabled={!!progress} onClick={() => {
           if (reference) setPin(undefined);
           if (active) stop();
           setRows(prev => prev.filter(r => r.id !== row.id));
@@ -164,9 +167,8 @@ export function ToneDna() {
           <button disabled={locked} onClick={() => add(examples)}>Try library amps</button>
           <button className="primary" disabled={locked} onClick={() => input.current?.click()}>+ Add .nam files</button>
           <input hidden ref={input} aria-label="Local captures" type="file" multiple accept=".nam" onChange={event => {
-            const files = Array.from(event.target.files ?? []);
+            if (event.target.files) void add(event.target.files);
             event.target.value = '';
-            void add(files.map(local));
           }} />
         </div>
       </section>

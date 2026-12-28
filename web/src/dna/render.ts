@@ -1,6 +1,6 @@
-import { NamEngine } from 'neural-amp-modeler-wasm';
-import { checkCapture } from './capture';
-import { makeProbe, measure, rate } from './probes';
+import { NamEngine, type NamNode } from 'neural-amp-modeler-wasm';
+import { checkCapture } from './capture.ts';
+import { makeProbe, measure, rate } from './probes.ts';
 
 export type Result = ReturnType<typeof measure> & {
   name: string;
@@ -10,32 +10,53 @@ export type Result = ReturnType<typeof measure> & {
 
 const probe = makeProbe();
 
+function disposeOfflineNode(node: NamNode) {
+  node.disconnect();
+  // Give the worklet time to destroy its heap. A completed offline context
+  // may never service another message, so close the port even without a reply.
+  let closed = false;
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    node.port.onmessage = null;
+    node.port.close();
+  }
+  const timer = setTimeout(close, 1000);
+  void node.dispose().then(close, close);
+}
+
 async function render(json: string, calibrate: boolean) {
   const sourceType = checkCapture(json);
 
   const context = new OfflineAudioContext(1, probe.length, rate);
-  const engine = await NamEngine.attach(context, { assetBaseUrl: '/engine/' });
-  const node = await engine.createNode();
+  let timer: number | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => reject(new Error('Offline audio timed out. Try another browser.')), 20000);
+  });
+  let pending: Promise<NamNode> | undefined;
   try {
-    await node.setNormalize(false);
-    const info = await node.loadModel(json);
+    const engine = await Promise.race([NamEngine.attach(context, { assetBaseUrl: '/engine/' }), timeout]);
+    pending = engine.createNode();
+    const node = await Promise.race([pending, timeout]);
+    await Promise.race([node.setNormalize(false), timeout]);
+    const info = await Promise.race([node.loadModel(json), timeout]);
     if (info.sampleRate != null && info.sampleRate !== rate) throw new Error('Choose a 48 kHz A2 model.');
     if (calibrate) {
       if (!Number.isFinite(info.inputLevelDbu)) throw new Error('No input calibration. Try the digital comparison.');
-      await node.setCalibration(12);
+      await Promise.race([node.setCalibration(12), timeout]);
     }
     const source = context.createBufferSource();
     source.buffer = context.createBuffer(1, probe.length, rate);
     source.buffer.getChannelData(0).set(probe);
     source.connect(node).connect(context.destination);
     source.start();
-    const rendered = await context.startRendering();
+    const rendered = await Promise.race([context.startRendering(), timeout]);
     return { ...measure(rendered.getChannelData(0)), source: sourceType };
   } finally {
-    node.disconnect();
-    // Some browsers stop servicing worklet messages after an offline render.
-    // The entire context, including its private heap, is per capture.
-    void node.dispose().catch(() => {});
+    window.clearTimeout(timer);
+    // A node that finishes initializing after the deadline still needs disposal.
+    void pending?.then(disposeOfflineNode, () => {});
   }
 }
 
@@ -45,14 +66,6 @@ export async function analyze(json: string, name: string, calibrate: boolean, se
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   const id = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   if (seen.has(id)) throw new Error('Already measured.');
-  let timer: number | undefined;
-  try {
-    const timeout = new Promise<never>((_, reject) => {
-      timer = window.setTimeout(() => reject(new Error('Offline audio timed out. Try another browser.')), 20000);
-    });
-    const data = await Promise.race([render(json, calibrate), timeout]);
-    return { ...data, id, name };
-  } finally {
-    window.clearTimeout(timer);
-  }
+  const data = await render(json, calibrate);
+  return { ...data, id, name };
 }

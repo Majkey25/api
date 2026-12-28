@@ -1,11 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { NamEngine } from 'neural-amp-modeler-wasm';
 import { makeProbe, measure, rate, keys } from './probes.ts';
 import { rank } from './rank.ts';
-import { checkCapture } from './capture.ts';
+import { candidates, checkCapture, limit } from './capture.ts';
+import { analyze } from './render.ts';
 
 const input = makeProbe();
 const reference = measure(input);
+
+test('a duplicate and a failed measurement leave the last slot for the next capture', () => {
+  const seen = new Set(Array.from({ length: limit - 1 }, (_, i) => String(i)));
+  const attempted = [];
+  for (const { source } of candidates(['0', 'invalid', 'new', 'extra'], seen)) {
+    attempted.push(source);
+    if (source !== 'invalid') seen.add(source);
+  }
+  assert.deepEqual(attempted, ['0', 'invalid', 'new']);
+  assert.equal(seen.size, limit);
+});
+
+test('a huge selection is bounded and survives clearing the picker', () => {
+  const files = { length: 1_000_000, 0: 'first', 1: 'second', get [limit]() { assert.fail(); } };
+  const jobs = candidates(files, new Set());
+  assert.equal(jobs.next().value.source, 'first');
+  delete files[1];
+  const rest = [...jobs];
+  assert.equal(rest[0].source, 'second');
+  assert.equal(rest.length, limit - 1);
+});
 
 function waveNet(channels) {
   const layer = {
@@ -27,10 +50,13 @@ test('both A2 sizes can inherit 48 kHz, but an explicit conflicting rate is reje
     assert.equal(checkCapture(JSON.stringify({ sample_rate: 48000, ...shape })), 'NAM');
   }
   const submodels = [{ max_value: 0.5, model: waveNet(3) }, { max_value: 1, model: waveNet(8) }];
-  const trial = () => checkCapture(JSON.stringify({
-    sample_rate: 48000, architecture: 'SlimmableContainer', config: { submodels },
+  const trial = (tiers = submodels) => checkCapture(JSON.stringify({
+    sample_rate: 48000, architecture: 'SlimmableContainer', config: { submodels: tiers },
   }));
   assert.equal(trial(), 'NAM');
+  const [lite, full] = submodels;
+  assert.throws(() => trial([{ ...lite, max_value: 0.75 }, full]), /Lite or Full/);
+  assert.throws(() => trial([{ ...lite, model: full.model }, { ...full, model: lite.model }]), /Lite or Full/);
   for (const { model } of submodels) {
     model.sample_rate = 44100;
     assert.throws(trial, /48 kHz/);
@@ -38,6 +64,70 @@ test('both A2 sizes can inherit 48 kHz, but an explicit conflicting rate is reje
   }
   submodels[1].model.config.layers[0].dilations[22] = 4096;
   assert.throws(trial, /Lite or Full/);
+});
+
+test('offline nodes close once on disposal reply, failure or silence, even after a timeout', { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const previous = { window: globalThis.window, offline: globalThis.OfflineAudioContext };
+  globalThis.window = { isSecureContext: true, setTimeout, clearTimeout };
+  globalThis.OfflineAudioContext = class {
+    createBufferSource() { return { connect: node => node, start() {} }; }
+    createBuffer() { return { getChannelData: () => new Float32Array(input.length) }; }
+    async startRendering() { return { getChannelData: () => input }; }
+  };
+  t.after(() => {
+    globalThis.window = previous.window;
+    globalThis.OfflineAudioContext = previous.offline;
+  });
+  const json = JSON.stringify({ sample_rate: rate, ...waveNet(3) });
+  const run = () => analyze(json, 'test', false, new Set());
+  const attach = t.mock.method(NamEngine, 'attach');
+  for (const mode of ['reply', 'failure', 'silence', 'late node', 'stalled load']) {
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const calls = { disconnect: 0, dispose: 0, close: 0 };
+    const node = {
+      async setNormalize() {},
+      async loadModel() {
+        started.resolve();
+        if (mode === 'stalled load') return pending.promise;
+        if (mode === 'failure') throw new Error('Bad model');
+        return { sampleRate: rate };
+      },
+      connect() {},
+      disconnect() { calls.disconnect++; },
+      dispose() { calls.dispose++; return reply.promise; },
+      port: { onmessage() {}, close() { calls.close++; } },
+    };
+    attach.mock.mockImplementation(async () => ({
+      async createNode() {
+        if (mode !== 'late node') return node;
+        started.resolve();
+        return pending.promise;
+      },
+    }));
+    const timeout = mode === 'late node' || mode === 'stalled load';
+    const done = timeout ? assert.rejects(run(), /timed out/)
+      : mode === 'failure' ? assert.rejects(run(), /Bad model/) : run();
+    await started.promise;
+    if (timeout) t.mock.timers.tick(20000);
+    await done;
+    if (mode === 'late node') {
+      pending.resolve(node);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    if (mode === 'reply') reply.resolve();
+    if (mode === 'failure') reply.reject(new Error('Context closed'));
+    await Promise.resolve();
+    assert.equal(calls.close, Number(mode === 'reply' || mode === 'failure'));
+    t.mock.timers.tick(1000);
+    assert.equal(calls.close, 1);
+    reply.resolve();
+    await Promise.resolve();
+    assert.equal(node.port.onmessage, null);
+    assert.deepEqual(calls, { disconnect: 1, dispose: 1, close: 1 });
+  }
 });
 
 test('a matching weight count cannot hide a different history or channel layout', () => {

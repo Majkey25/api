@@ -1,5 +1,17 @@
 import { rate } from './probes.ts';
 
+export const limit = 16;
+
+export function* candidates<T>(sources: ArrayLike<T>, seen: ReadonlySet<string>) {
+  // Snapshot at most one list before the picker is cleared. Only a successful
+  // measurement grows seen, so a duplicate or bad file leaves the slot open.
+  const count = Math.min(sources.length, limit);
+  const jobs = Array.from({ length: count }, (_, i) => sources[i]);
+  for (let i = 0; i < count && seen.size < limit; i++) {
+    yield { source: jobs[i], i, count };
+  }
+}
+
 // The probe leaves room for 6,347 samples of A2 history. A longer
 // dilation can change the history without changing the weight count.
 const cycle = [1, 3, 7, 17, 41, 101, 239];
