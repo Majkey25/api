@@ -106,7 +106,10 @@ test('level matching uses every channel and leaves room for the backing', () => 
   const [steady, quiet, transient] = match([audio([1, -1]), audio([0, 0], [0.125, -0.125]), audio(pulse)]);
   assert.ok(Math.abs(steady.gain - quiet.gain * 0.125 / Math.SQRT2) < 1e-8);
   assert.ok(Math.abs(steady.gain - transient.gain * 0.9 / Math.sqrt(80)) < 1e-8);
-  assert.ok(quiet.gain * 0.125 + transient.gain * 0.9 <= 0.901);
+  for (const { audio, gain } of [steady, quiet, transient]) {
+    assert.ok(gain * level(audio).peak <= 0.45 + 1e-7);
+  }
+  assert.ok(Math.abs(transient.gain * level(transient.audio).peak - 0.45) < 1e-7);
 });
 
 test('a different DC bias per channel does not change the playback trim or input drive', () => {
@@ -191,6 +194,7 @@ test('arena bounds the selection and only opens saved models when needed', async
   checkEntries([rig.first, saved, bad]);
   assert.throws(() => checkEntries([saved]), /between/);
   assert.throws(() => checkEntries(Array(maxEntries + 1).fill(saved)), /between/);
+  assert.throws(() => checkEntries({ length: 1_000_000, [Symbol.iterator]() { assert.fail(); } }), /between/);
   assert.throws(() => checkEntries([saved, rig.cab]), /NAM/);
   assert.throws(() => checkEntries([saved, { name: saved.name, size: 19 * 1024 * 1024 }]), /18 MiB/);
   assert.equal((await openEntry(rig.first)).first, rig.first);
@@ -200,6 +204,54 @@ test('arena bounds the selection and only opens saved models when needed', async
 
 test('a cancelled render cannot start decoding or publish progress', async () => {
   await assert.rejects(compare(null, null, [], () => assert.fail(), AbortSignal.abort()), { name: 'AbortError' });
+});
+
+test('Cancel releases a comparison before pending reads and decodes finish', { timeout: 3000 }, async t => {
+  const previous = { buffer: globalThis.AudioBuffer, offline: globalThis.OfflineAudioContext };
+  globalThis.AudioBuffer = class {
+    constructor({ length }) { return audio(new Float32Array(length)); }
+  };
+  t.after(() => {
+    globalThis.AudioBuffer = previous.buffer;
+    globalThis.OfflineAudioContext = previous.offline;
+  });
+  const clip = audio(new Float32Array(24000));
+  clip.getChannelData(0)[0] = 0.5;
+  const wav = makeWav(clip, 1);
+  const chain = { first: rig.first, cab: new File([wav], 'cab.wav') };
+  const saved = await saveRig(chain, 1);
+  const attach = t.mock.method(NamEngine, 'attach', () => assert.fail('Unexpected render'));
+  for (const stage of ['read', 'dry', 'backing', 'rig', 'cab']) {
+    const controller = new AbortController();
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    function stall() {
+      started.resolve();
+      return pending.promise;
+    }
+    const dry = new File([wav], 'dry.wav');
+    const backing = new File([wav], 'mix.wav');
+    const entry = new File([saved], 'saved.mix.json');
+    if (stage === 'read') t.mock.method(dry, 'arrayBuffer', stall);
+    if (stage === 'rig') t.mock.method(entry, 'text', stall);
+    let decodes = 0;
+    globalThis.OfflineAudioContext = class {
+      async decodeAudioData() {
+        return ['dry', 'backing', 'cab'][decodes++] === stage ? stall() : clip;
+      }
+    };
+    const progress = [];
+    const result = compare(dry, backing, [entry, chain], message => progress.push(message), controller.signal);
+    await started.promise;
+    const before = { decodes, updates: progress.length };
+    controller.abort();
+    const nextTurn = new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(Promise.race([result, nextTurn]), { name: 'AbortError' }, stage);
+    pending.resolve(stage === 'read' ? await wav.arrayBuffer() : stage === 'rig' ? await saved.text() : clip);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual({ decodes, updates: progress.length }, before, stage);
+    assert.equal(attach.mock.callCount(), 0);
+  }
 });
 
 function mockPreflight(t, loadModel) {

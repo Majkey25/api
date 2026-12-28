@@ -23,16 +23,31 @@ export function disposeOfflineNode(node: NamNode) {
   void node.dispose().then(close, close);
 }
 
-async function decode(file: File, impulse = false) {
+// File reads and browser decodes cannot be stopped. Release the caller on
+// Cancel and ignore a late result instead of starting the next stage.
+async function cancellable<T>(signal: AbortSignal, start: () => Promise<T>) {
+  signal.throwIfAborted();
+  let fail: (reason: unknown) => void;
+  const aborted = new Promise<never>((_, reject) => { fail = reject; });
+  const cancel = () => fail(signal.reason);
+  signal.addEventListener('abort', cancel);
+  try {
+    return await Promise.race([start(), aborted]);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
+async function decode(file: File, signal: AbortSignal, impulse = false) {
   const maxSeconds = impulse ? 2 : 30;
   const invalid = new Error(file.name + ' must be a mono or stereo WAV up to ' + maxSeconds + ' seconds.');
   if (file.size > 32 * 1024 * 1024 || !/\.wav$/i.test(file.name)) throw invalid;
-  const bytes = await file.arrayBuffer();
+  const bytes = await cancellable(signal, () => file.arrayBuffer());
   const header = new TextDecoder().decode(bytes.slice(0, 12));
   if (!header.startsWith('RIFF') || !header.endsWith('WAVE')) throw invalid;
   if (!impulse && constantPcm(bytes)) throw new Error('Silent recording. Choose a clip with audio.');
   const ctx = new OfflineAudioContext(2, 1, rate);
-  const buffer = await ctx.decodeAudioData(bytes).catch(() => { throw invalid; });
+  const buffer = await cancellable(signal, () => ctx.decodeAudioData(bytes).catch(() => { throw invalid; }));
   if (buffer.duration > maxSeconds || buffer.numberOfChannels > 2) throw invalid;
   return buffer;
 }
@@ -110,7 +125,7 @@ export async function checkArena(entries: File[], progress: (message: string) =>
         const rig: Rig = await openEntry(entry);
         node = await load(rig.first, node);
         if (rig.second) await load(rig.second, node);
-        if (rig.cab) await decode(rig.cab, true);
+        if (rig.cab) await decode(rig.cab, signal, true);
       } catch (reason) {
         if (reason instanceof Error && !signal.aborted) {
           throw new Error('Rig ' + (i + 1) + ' (' + entry.name + '). ' + reason.message);
@@ -125,7 +140,7 @@ export async function checkArena(entries: File[], progress: (message: string) =>
 // listener's audio thread. Prime from the end of the loop to include cab tails.
 async function render(rig: Rig, dry: AudioBuffer, length: number, signal: AbortSignal) {
   if (rig.cab) checkStage(rig.cab, 'ir');
-  const ir = rig.cab && await decode(rig.cab, true);
+  const ir = rig.cab && await decode(rig.cab, signal, true);
   const lead = Math.round(0.5 * rate) + (ir?.length ?? 0);
   const ctx = new OfflineAudioContext(ir?.numberOfChannels ?? 1, length + lead, rate);
   return withEngine(ctx, signal, async (load, startTimeout) => {
@@ -196,9 +211,9 @@ export function match(buffers: AudioBuffer[]) {
 export async function compare(dryFile: File, mixFile: File | undefined, entries: (Rig | File)[],
   progress: (message: string) => void, signal: AbortSignal) {
   signal.throwIfAborted();
-  const input = await decode(dryFile);
+  const input = await decode(dryFile, signal);
   signal.throwIfAborted();
-  const mix = mixFile && await decode(mixFile);
+  const mix = mixFile && await decode(mixFile, signal);
   signal.throwIfAborted();
   const length = mix ? Math.min(input.length, mix.length) : input.length;
   if (length < rate / 2) throw new Error('Choose clips at least half a second long.');
@@ -216,7 +231,7 @@ export async function compare(dryFile: File, mixFile: File | undefined, entries:
   for (const entry of entries) {
     signal.throwIfAborted();
     progress('Rendering rig ' + (clips.length + 1) + ' of ' + entries.length + '…');
-    const rig = entry instanceof File ? await openEntry(entry) : entry;
+    const rig = entry instanceof File ? await cancellable(signal, () => openEntry(entry)) : entry;
     signal.throwIfAborted();
     clips.push(await render(rig, dry, length, signal));
     rigs.push(rig);

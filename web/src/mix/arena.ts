@@ -2,7 +2,7 @@ import { checkStage, readRig } from './files.ts';
 
 export const maxEntries = 64;
 
-export function checkEntries(entries: File[]) {
+export function checkEntries(entries: FileList | File[]) {
   if (entries.length < 2 || entries.length > maxEntries) {
     throw new Error('Choose between 2 and ' + maxEntries + ' files together.');
   }

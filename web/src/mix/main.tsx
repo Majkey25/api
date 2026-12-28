@@ -82,7 +82,7 @@ function Picker({ label, accept, value, optional, icon, onChange }: PickerProps)
   );
 }
 
-function ArenaPicker({ entries, choose }: { entries: File[]; choose: (files: File[]) => void }) {
+function ArenaPicker({ entries, choose }: { entries: File[]; choose: (files: FileList) => void }) {
   const action = entries.length ? 'Replace files' : 'Choose files';
   return (
     <label className="arena-picker">
@@ -96,7 +96,7 @@ function ArenaPicker({ entries, choose }: { entries: File[]; choose: (files: Fil
       <b>{action}</b>
       <input aria-label={action + ' for Arena rigs'} title={action} aria-describedby="arena-count"
         type="file" multiple accept=".nam,.mix.json" onChange={event => {
-        if (event.target.files?.length) choose(Array.from(event.target.files));
+        if (event.target.files?.length) choose(event.target.files);
         event.target.value = '';
       }} />
     </label>
@@ -142,10 +142,10 @@ function Setup() {
     setSolo(false);
   }
 
-  function chooseEntries(files: File[]) {
+  function chooseEntries(files: FileList) {
     try {
       checkEntries(files);
-      setEntries(files);
+      setEntries(Array.from(files));
       setError('');
     } catch (reason) {
       setError(errorMessage(reason));
